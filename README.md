@@ -46,12 +46,12 @@ plus about 10 seconds.
 
 | Placeholder | Where it comes from | Where it goes |
 |---|---|---|
-| `<registry-project>` | Edgegap dashboard > Container Registry (looks like `edgegap-xxxxxxxx`) | GitHub variable `EDGEGAP_REGISTRY_PROJECT` |
-| registry username / token | Container Registry > Credentials | GitHub secrets `EDGEGAP_REGISTRY_USERNAME`, `EDGEGAP_REGISTRY_TOKEN` (never in the code) |
-| `<image-tag>` | The build summary of the Server image workflow (`YYYYMMDD-HHMM`) | App version tag and name, `matchmaker/star-snatch.json` |
-| `<server-url>` | Deployments > your deployment: `wss://<fqdn>:<external port>` | `?server=` on the page URL (step 6) |
+| `<registry-project>` | Printed by `scripts/edgegap-setup.mjs` (looks like `edgegap-xxxxxxxx`) | Nowhere: the script and the CI job read it from the API |
+| Edgegap API token | Dashboard > User Settings > Tokens | Your shell as `EDGEGAP_API_TOKEN`, and the GitHub secret `EDGEGAP_API_TOKEN` (never in the code) |
+| `<image-tag>` | The script's tag, or the build summary of the Server image workflow (`YYYYMMDD-HHMM`) | App version tag and name, `matchmaker/star-snatch.json` |
+| `<server-url>` | The deployment's `gameport` address: `wss://<fqdn>:<external port>` | `?server=` on the page URL (step 6) |
 | `<page-origin>` | Where you serve `client/` (`http://localhost:8080`, `https://<org>.github.io`...) | `allowed_cors_origins` in `matchmaker/star-snatch.json` |
-| `<matchmaker-url>`, `<matchmaker-token>` | Matchmaker page > API URL and Auth Token | `client/config.js` |
+| `<matchmaker-url>`, `<matchmaker-token>` | Printed by `scripts/edgegap-setup.mjs` | `client/config.js` |
 
 The matchmaker Auth Token is a client token: it can only ask for matches and is made to ship in
 game pages. Never put your Edgegap API token in the page, the repo or the image.
@@ -151,17 +151,71 @@ stars itself. Player names come from other players, so the page escapes them bef
 **Done when:** `npm install && npm run test:local` prints `PASS`, and two tabs on the local page
 (**Local server :7777**) see the same match.
 
+## Set up with the API
+
+One script does the whole Edgegap side: registry, image push, application and version, and the matchmaker. No dashboard needed.
+
+```bash
+export EDGEGAP_API_TOKEN="token <your API token>"   # PowerShell: $env:EDGEGAP_API_TOKEN = "token <your API token>"
+docker build --platform linux/amd64 -f server/Dockerfile -t star-snatch:local .
+node scripts/edgegap-setup.mjs --image star-snatch:local --origins https://<org>.github.io
+```
+
+The script:
+1. creates (or reuses) your Container Registry project and issues short-lived push credentials, then deletes them after the push;
+2. pushes the image tagged with the UTC date and time (`YYYYMMDD-HHMM`);
+3. creates the application `star-snatch` and a version named after the tag: 0.25 vCPU, 30 minutes max, port 7777 `WS` named `gameport` with TLS Upgrade on, and the three env vars of step 5 (running it again moves the version to the new tag);
+4. creates and starts a matchmaker from [`matchmaker/star-snatch.json`](matchmaker/star-snatch.json) (free tier, the version set to your tag) and prints its **URL** and **token**. They are printed only, never written to tracked files.
+
+Options: `--app`, `--name` (matchmaker name), `--tag`, `--origins` (extra CORS origins, comma separated), `--only registry|matchmaker`, `--delete` (stops and removes the matchmaker). A free matchmaker runs for 3 hours; run the script again to start it again.
+
+<details>
+<summary>The same steps with curl</summary>
+
+```bash
+H="Authorization: $EDGEGAP_API_TOKEN"; API=https://api.edgegap.com
+
+# 1. Registry and short-lived credentials (the secret is the docker password; the credentials last 24 h)
+curl -s -X POST -H "$H" $API/v3/container-registry                       # -> project
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' -d '{"label":"star-snatch"}' \
+  $API/v3/container-registry/short-lived-credentials                     # -> id, username, secret
+echo "<secret>" | docker login registry.edgegap.com --username "<username>" --password-stdin
+docker tag star-snatch:local registry.edgegap.com/<project>/star-snatch:<tag>
+docker push registry.edgegap.com/<project>/star-snatch:<tag>
+curl -s -X DELETE -H "$H" $API/v3/container-registry/short-lived-credentials/<id>
+
+# 2. Application and version
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' -d '{"name":"star-snatch","is_active":true,"image":"<base64 icon>"}' $API/v1/app
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' $API/v1/app/star-snatch/version -d '{
+  "name":"<tag>","is_active":true,"docker_repository":"registry.edgegap.com","registry_profile":"Edgegap",
+  "docker_image":"<project>/star-snatch","docker_tag":"<tag>","req_cpu":256,"req_memory":512,"req_video":0,"max_duration":30,
+  "envs":[{"key":"EMPTY_TIMEOUT_S","value":"15","is_secret":false},{"key":"FIRST_JOIN_TIMEOUT_S","value":"60","is_secret":false},{"key":"RESULTS_SECONDS","value":"8","is_secret":false}],
+  "ports":[{"port":7777,"protocol":"WS","to_check":true,"tls_upgrade":true,"name":"gameport"}]}'
+
+# 3. Matchmaker: create from matchmaker/star-snatch.json (drop its "version" key, set the profile's application.version), start, read URL and token
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' $API/v3/managed-services/matchmaking/instances -d '{
+  "name":"star-snatch","tier":"free","location":null,"service_version":"3.3.3","config":<matchmaker/star-snatch.json>}'
+curl -s -X POST -H "$H" $API/v3/managed-services/matchmaking/instances/<id>/start
+curl -s -H "$H" $API/v3/managed-services/matchmaking/instances/<id>/access      # -> url, token
+
+# 4. Direct deployment without a matchmaker (step 6)
+curl -s -X POST -H "$H" -H 'Content-Type: application/json' $API/v1/deploy -d '{"app_name":"star-snatch","version_name":"<tag>","ip_list":["<player public IP>"]}'
+```
+
+</details>
+
+Prefer the dashboard? **Container Registry**, **Applications** and **Matchmaker → Create Matchmaker** (upload the config file) give the same result. The steps below use the script and mention the dashboard path where it differs.
+
 ## Step 4: Build the server image with GitHub Actions
 
 `.github/workflows/server-image.yml` builds the server on every push to `main` (and on demand),
 checks the rules match the artifact, runs the local match test, and pushes the image to the
 Edgegap Container Registry as `registry.edgegap.com/<registry-project>/star-snatch:<image-tag>`.
 
-One-time setup in the GitHub repo (Settings > Secrets and variables > Actions):
-
-1. Variable `EDGEGAP_REGISTRY_PROJECT` = `<registry-project>`.
-2. Secrets `EDGEGAP_REGISTRY_USERNAME` and `EDGEGAP_REGISTRY_TOKEN` from the Credentials box. Don't
-   click Regenerate Token if other projects already push to that registry.
+One-time setup in the GitHub repo (Settings > Secrets and variables > Actions): the secret
+`EDGEGAP_API_TOKEN` (the same API token as above, value starting with `token `). The job asks the API
+for short-lived registry credentials, pushes, and deletes the credentials when it is done, so there is
+no registry password to store.
 
 > **Pitfall:** with its default settings, `docker/build-push-action` adds provenance attestations,
 > which wrap the image in a multi-manifest index. Edgegap then fails with "Unable to pull image from
@@ -169,15 +223,15 @@ One-time setup in the GitHub repo (Settings > Secrets and variables > Actions):
 
 **Done when:** the workflow's summary shows `Pushed registry.edgegap.com/...:<image-tag>`.
 
-## Step 5: Create the app version in the Edgegap dashboard
+## Step 5: Create the app version
 
-Applications > Create application (`star-snatch`), then the version form:
+`node scripts/edgegap-setup.mjs --only registry --image <image>` creates it (see *Set up with the API*). To create it by hand instead (API: `POST /v1/app/star-snatch/version`, or the dashboard: Applications > Create application, then the version form):
 
 | Setting | Value | Why |
 |---|---|---|
 | Version name | `<image-tag>` | Easy to match builds to versions. |
 | vCPU | 0.25 (512 MB RAM) | Plenty for a 4-player Node.js match. |
-| Registry | Edgegap (registry.edgegap.com), repository `<registry-project>/star-snatch`, tag `<image-tag>` | The dashboard fills the pull credentials. |
+| Registry | Edgegap (registry.edgegap.com), repository `<registry-project>/star-snatch`, tag `<image-tag>` | The Edgegap registry fills the pull credentials. |
 | Max duration | 30 minutes | A backstop: the server normally stops itself much earlier. |
 | Restart policy | Never | A crashed match should end, not restart half-played. |
 | Port | 7777, protocol **WS**, name `gameport`, **TLS Upgrade on** | Pages on https can only open `wss://`. Edgegap adds TLS in front, so the server stays plain `ws`. |
@@ -196,8 +250,9 @@ env vars.
 The quickest way online, and enough for playing with friends: start one server and share its
 address.
 
-1. Deployments > Create deployment, pick `star-snatch` and `<image-tag>`, and place it near the
-   players (or let your coding agent call `edgegap_deploy` through the Edgegap MCP).
+1. Create a deployment of `star-snatch` / `<image-tag>` near the players: `POST /v1/deploy` with
+   `app_name`, `version_name` and `ip_list` (the curl above), the dashboard's Deployments > Create
+   deployment, or your coding agent through `edgegap_deploy` in the Edgegap MCP.
 2. When it is Ready, copy the `gameport` address: `wss://<fqdn>:<external port>` is `<server-url>`.
 3. Everyone opens `<page>?server=<server-url>`. The page joins that server straight away. Bots fill
    the empty seats, and the match starts 15 seconds after the first player joins.
@@ -212,10 +267,10 @@ For a **Find match** button that groups strangers and starts a server for each m
 1. In `matchmaker/star-snatch.json`, set `application.version` to `<image-tag>` and list every
    `<page-origin>` in `allowed_cors_origins` (scheme + host + port; the file starts with
    `http://localhost:8080`).
-2. Matchmakers > Create Matchmaker, upload the file, **Create and Start**. The dashboard may warn
-   that the image "is not cached" or "not valid" when it can't check a private registry: continue,
-   the end-to-end test proves it.
-3. Copy the **API URL** and **Auth Token** into `client/config.js` (or a git-ignored
+2. `node scripts/edgegap-setup.mjs --only matchmaker --tag <image-tag> --origins <page-origin>`
+   creates the matchmaker from the file and starts it (dashboard alternative: Matchmakers > Create
+   Matchmaker, upload the file, **Create and Start**).
+3. Copy the printed **URL** and **token** into `client/config.js` (or a git-ignored
    `client/config.local.js` with the same shape, or `?mm=<url>&token=<token>` on the page URL).
 
 The profile `star-snatch` matches 2 to 4 players. After 20 seconds in the queue, a lone player gets a
@@ -228,7 +283,8 @@ players...".
 
 1. Serve the page: `npm run client`, then http://localhost:8080 (or publish `client/` with
    `.github/workflows/pages.yml`, and add `https://<org>.github.io` to the CORS list).
-2. Actions > **Matchmaker e2e** > Run workflow (it reads `client/config.js`). Two headless players
+2. Run the test: `MM_URL=<matchmaker-url> MM_TOKEN=<matchmaker-token> npm run e2e`, or Actions >
+   **Matchmaker e2e** > Run workflow (it reads `client/config.js`). Two headless players
    queue, land on the same server, play a match, and the test checks that the server stopped
    itself. The passing run for this example:
 
@@ -245,7 +301,7 @@ players...".
 3. Open the page in two browser windows and click **Find match** in both within 20 seconds. Both
    land in the same match with two bots, on a server near you. `?autoplay=1` on the URL starts
    Find match on page load.
-4. In the dashboard's Deployments list, nothing stays running after the match.
+4. In the Deployments list (`GET /v1/deployments`, or the dashboard), nothing stays running after the match.
 
 **Done when:** the e2e workflow prints `PASS` and the two windows played one match together.
 
@@ -256,7 +312,7 @@ Nothing here should run non-stop:
 - Each match server stops itself when the match ends (or 15 s after everyone leaves, or 60 s if
   nobody joins; 30 minutes at most). Stop a direct deployment from step 6 yourself if nobody joined
   it.
-- **Stop or delete the matchmaker** when you're done testing. On the free tier it stops by itself
+- **Stop or delete the matchmaker** when you're done testing: `node scripts/edgegap-setup.mjs --delete`. On the free tier it stops by itself
   about 3 hours after each start; Start or Quick Restart brings it back for the next session.
 - If you published the page, players only get "Could not find a match" while the matchmaker is
   off; **Play vs bots** keeps working. Unpublish it (Settings > Pages) if you don't want it up.
@@ -293,7 +349,8 @@ Nothing here should run non-stop:
 - `client/rules.js`: generated from the artifact. Imported by the page and by the server.
 - `client/index.html`: Claude's page with online play added; `client/online.js`, `net.js`, `config.js`: Edgegap JS SDK matchmaking, the WebSocket client, the matchmaker settings.
 - `server/`: room, phases, bots, self-stop (Edgegap templates); `game.js` wraps the rules.
-- `matchmaker/star-snatch.json`: matchmaker config to upload in the Edgegap dashboard.
+- `matchmaker/star-snatch.json`: matchmaker config used by the setup script (or uploaded in the dashboard).
+- `scripts/edgegap-setup.mjs`: registry, push, app version and matchmaker through the Edgegap API.
 - `tests/`: local match test and matchmaker end-to-end test.
 - `.github/workflows/`: server image build, matchmaker e2e, optional GitHub Pages.
 
